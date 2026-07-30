@@ -68,14 +68,28 @@ jobs:
           distribution: temurin
           java-version: '17'
 
-      - name: Instalar Android SDK + NDK
-        uses: android-actions/setup-android@v3
-        with:
-          packages: >-
-            build-tools;${{ env.BUILD_TOOLS }}
-            platforms;android-29
-            platforms;android-35
-            ndk;${{ env.NDK_VERSION }}
+      - name: Instalar Android SDK + NDK (manual, na pasta do usuário)
+        working-directory: ${{ github.workspace }}
+        run: |
+          set -e
+          export ANDROID_HOME="$HOME/android-sdk"
+          echo "ANDROID_HOME=$ANDROID_HOME" >> "$GITHUB_ENV"
+          echo "ANDROID_SDK_ROOT=$ANDROID_HOME" >> "$GITHUB_ENV"
+
+          echo '= Baixando command line tools ='
+          curl -sSLo /tmp/cmdtools.zip https://dl.google.com/android/repository/commandlinetools-linux-11076708_latest.zip
+          mkdir -p "$ANDROID_HOME/cmdline-tools"
+          unzip -q -o /tmp/cmdtools.zip -d "$ANDROID_HOME/cmdline-tools"
+          mv "$ANDROID_HOME/cmdline-tools/cmdline-tools" "$ANDROID_HOME/cmdline-tools/latest"
+          rm /tmp/cmdtools.zip
+
+          export PATH="$ANDROID_HOME/cmdline-tools/latest/bin:$PATH"
+          echo "$ANDROID_HOME/cmdline-tools/latest/bin" >> "$GITHUB_PATH"
+
+          echo '= Instalando pacotes do SDK ='
+          yes | sdkmanager --licenses > /dev/null || true
+          sdkmanager "build-tools;${{ env.BUILD_TOOLS }}" "platforms;android-29" "platforms;android-35" "ndk;${{ env.NDK_VERSION }}"
+          ls "$ANDROID_HOME"
 
       - name: Instalar Haxe ${{ env.HAXE_VERSION }}
         uses: funkincrew/ci-haxe@v3.2.7
