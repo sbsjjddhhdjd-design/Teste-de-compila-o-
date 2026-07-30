@@ -1,0 +1,248 @@
+name: Build FNF Android APK (Botplay)
+
+# Este workflow:
+#  1. Baixa o código-fonte oficial do Friday Night Funkin' (FunkinCrew/Funkin) na tag desejada;
+#  2. Aplica um patch em source/funkin/play/PlayState.hx para ativar o Botplay por padrão;
+#  3. Instala Haxe/haxelib/hmm (mesma toolchain usada no CI oficial do FunkinCrew);
+#  4. Instala Android SDK/NDK e configura o Lime (`lime setup android`);
+#  5. Compila o APK em modo release (arm64 por padrão);
+#  6. Assina o APK com uma keystore de testes gerada na hora;
+#  7. Publica o APK como artifact para download.
+
+on:
+  workflow_dispatch:
+    inputs:
+      fnf_version:
+        description: 'Versão do FNF (tag do repositório FunkinCrew/Funkin)'
+        required: true
+        default: 'v0.8.5'
+        type: string
+      enable_botplay:
+        description: 'Ativar Botplay por padrão (botPlayMode: true)'
+        required: true
+        default: true
+        type: boolean
+      include_armv7:
+        description: 'Também compilar para armv7 (32 bits). Dobra o tempo de compilação.'
+        required: true
+        default: false
+        type: boolean
+  push:
+    branches:
+      - main
+
+env:
+  HAXE_VERSION: '4.3.6'
+  NDK_VERSION: '29.0.13113456'
+  BUILD_TOOLS: '35.0.0'
+  FNF_REF: ${{ inputs.fnf_version || 'v0.8.5' }}
+  GIT_TERMINAL_PROMPT: '0'
+  DEBIAN_FRONTEND: 'noninteractive'
+  GRADLE_OPTS: '-Xmx4g -Dfile.encoding=UTF-8'
+
+jobs:
+  build:
+    name: FNF ${{ inputs.fnf_version || 'v0.8.5' }} — APK Android com Botplay
+    runs-on: ubuntu-latest
+    timeout-minutes: 360
+    defaults:
+      run:
+        working-directory: funkin
+        shell: bash
+
+    steps:
+      - name: Liberar espaço em disco
+        uses: jlumbroso/free-disk-space@v1.3.1
+        with:
+          tool-cache: true
+          android: true
+          dotnet: true
+          haskell: true
+          large-packages: true
+          docker-images: true
+          swap-storage: true
+
+      - name: Instalar JDK 17
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+
+      - name: Instalar Android SDK + NDK
+        uses: android-actions/setup-android@v3
+        with:
+          packages: >-
+            build-tools;${{ env.BUILD_TOOLS }}
+            platforms;android-29
+            platforms;android-35
+            ndk;${{ env.NDK_VERSION }}
+
+      - name: Instalar Haxe ${{ env.HAXE_VERSION }}
+        uses: funkincrew/ci-haxe@v3.2.7
+        with:
+          haxe-version: ${{ env.HAXE_VERSION }}
+
+      - name: Instalar dependências nativas do host
+        working-directory: ${{ github.workspace }}
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            g++ make \
+            libx11-dev libxi-dev libxext-dev libxinerama-dev libxrandr-dev \
+            libgl-dev libgl1-mesa-dev \
+            libasound2-dev libpulse-dev
+          sudo ln -sf /usr/lib/x86_64-linux-gnu/libffi.so.8 /usr/lib/x86_64-linux-gnu/libffi.so.6 || true
+
+      - name: Baixar FunkinCrew/Funkin (${{ env.FNF_REF }}) com submódulos
+        uses: actions/checkout@v4
+        with:
+          repository: FunkinCrew/Funkin
+          ref: ${{ env.FNF_REF }}
+          path: funkin
+          submodules: recursive
+
+      - name: Ajustar git
+        working-directory: ${{ github.workspace }}
+        run: |
+          git config --global --replace-all safe.directory "$GITHUB_WORKSPACE"
+          git config --global advice.detachedHead false
+
+      - name: "Aplicar patch do Botplay (padrão: ativado)"
+        if: ${{ github.event_name != 'workflow_dispatch' || inputs.enable_botplay }}
+        run: |
+          set -euo pipefail
+          FILE=source/funkin/play/PlayState.hx
+          sed -i 's/public var isBotPlayMode:Bool = false;/public var isBotPlayMode:Bool = true;/' "$FILE"
+          sed -i 's/params\.botPlayMode ?? false;/params.botPlayMode ?? true;/' "$FILE"
+          echo '=== Linhas após o patch ==='
+          grep -n 'isBotPlayMode:Bool = \|params\.botPlayMode ??' "$FILE" | head -5
+          grep -q 'public var isBotPlayMode:Bool = true;' "$FILE"
+          grep -q 'params\.botPlayMode ?? true;' "$FILE"
+          git diff --stat || true
+
+      - name: Configurar haxelib + hmm (forks do FunkinCrew, branch funkin-patches)
+        run: |
+          GLOBAL_REPO="$(haxelib config --global)"
+          sudo mkdir -p "$GLOBAL_REPO"
+          sudo chown -R "$USER:$USER" "$GLOBAL_REPO"
+          haxelib fixrepo --global || true
+          haxelib --debug --never --global install haxelib 4.1.0
+          haxelib --debug --global set haxelib 4.1.0
+          haxelib --global remove haxelib git || true
+          haxelib --global remove hmm || true
+          rm -rf .haxelib
+          haxelib --debug --never --global git haxelib https://github.com/FunkinCrew/haxelib.git funkin-patches --skip-dependencies
+          haxelib --debug --never --global git hmm https://github.com/FunkinCrew/hmm funkin-patches
+          haxelib --debug --never newrepo
+          haxelib version
+
+      - name: Restaurar cache das dependências (hmm)
+        id: cache-hmm
+        uses: actions/cache@v4
+        with:
+          path: funkin/.haxelib
+          key: haxe-hmm-${{ runner.os }}-${{ hashFiles('funkin/hmm.json') }}
+
+      - name: Instalar dependências do jogo (hmm install)
+        if: ${{ steps.cache-hmm.outputs.cache-hit != 'true' }}
+        run: haxelib --global run hmm install -q
+
+      - name: Compilar a ferramenta do hxcpp
+        run: |
+          cd .haxelib/hxcpp/git/tools/hxcpp
+          haxe compile.hxml
+          cd ../../../../..
+
+      - name: Restaurar cache de compilação do hxcpp
+        uses: actions/cache@v4
+        with:
+          path: ${{ runner.temp }}/hxcpp_cache
+          key: hxcpp-android-${{ runner.os }}-${{ hashFiles('funkin/hmm.json') }}
+          restore-keys: |
+            hxcpp-android-${{ runner.os }}-
+
+      - name: Ativar cache do hxcpp
+        run: |
+          echo "HXCPP_COMPILE_CACHE=${{ runner.temp }}/hxcpp_cache" >> "$GITHUB_ENV"
+          echo "HXCPP_CACHE_MB=4096" >> "$GITHUB_ENV"
+
+      - name: Restaurar cache do Gradle
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.gradle/caches
+            ~/.gradle/wrapper
+          key: gradle-android-${{ hashFiles('funkin/hmm.json') }}
+          restore-keys: |
+            gradle-android-
+
+      - name: lime setup android (não-interativo)
+        run: |
+          haxelib run lime setup || true
+          printf '%s\n%s\n%s\n' \
+            "$ANDROID_HOME" \
+            "$ANDROID_HOME/ndk/${{ env.NDK_VERSION }}" \
+            "$JAVA_HOME" | haxelib run lime setup android
+          echo '--- ~/.lime/config.xml ---'
+          cat ~/.lime/config.xml || true
+          ls -la "$ANDROID_HOME/ndk/${{ env.NDK_VERSION }}"
+
+      - name: Compilar o jogo (lime build android -release)
+        run: |
+          FLAGS="-DNO_FEATURE_MOBILE_ADVERTISEMENTS"
+          if [ "${{ inputs.include_armv7 }}" != "true" ]; then
+            FLAGS="$FLAGS -DEXCLUDE_ARMV7"
+          fi
+          echo "Flags do build: $FLAGS"
+          haxelib run lime build android -release -v --times $FLAGS
+        timeout-minutes: 300
+
+      - name: Localizar e assinar o APK
+        working-directory: ${{ github.workspace }}
+        run: |
+          set -euo pipefail
+          export BUILD_TOOLS_DIR="$ANDROID_HOME/build-tools/${{ env.BUILD_TOOLS }}"
+
+          echo '=== APKs gerados ==='
+          find funkin/export -name '*.apk' || true
+          APK="$(find funkin/export -name '*.apk' | grep -i release | head -n 1 || true)"
+          if [ -z "$APK" ]; then APK="$(find funkin/export -name '*.apk' | head -n 1)"; fi
+          if [ -z "$APK" ]; then echo 'Nenhum APK encontrado!'; exit 1; fi
+          echo "APK: $APK"
+
+          keytool -genkeypair -v \
+            -keystore "$RUNNER_TEMP/botplay.keystore" -alias botplay \
+            -keyalg RSA -keysize 2048 -validity 10000 \
+            -storepass botplay123 -keypass botplay123 \
+            -dname "CN=FNF Botplay CI, OU=CI, O=Teste de Compilacao, C=BR"
+
+          "$BUILD_TOOLS_DIR/zipalign" -f -p 4 "$APK" "$RUNNER_TEMP/funkin-aligned.apk"
+          "$BUILD_TOOLS_DIR/apksigner" sign \
+            --ks "$RUNNER_TEMP/botplay.keystore" --ks-key-alias botplay \
+            --ks-pass pass:botplay123 --key-pass pass:botplay123 \
+            --out "Funkin-${{ env.FNF_REF }}-botplay-arm64.apk" \
+            "$RUNNER_TEMP/funkin-aligned.apk"
+          "$BUILD_TOOLS_DIR/apksigner" verify --print-certs "Funkin-${{ env.FNF_REF }}-botplay-arm64.apk" | head -5
+          ls -lh "Funkin-${{ env.FNF_REF }}-botplay-arm64.apk"
+
+      - name: Publicar artifact com o APK
+        uses: actions/upload-artifact@v4
+        with:
+          name: Funkin-${{ env.FNF_REF }}-botplay-android
+          path: Funkin-${{ env.FNF_REF }}-botplay-arm64.apk
+          retention-days: 14
+          if-no-files-found: error
+
+      - name: Resumo
+        working-directory: ${{ github.workspace }}
+        if: ${{ always() && job.status == 'success' }}
+        run: |
+          {
+            echo '## Build concluído :tada:'
+            echo
+            echo "- Versão do FNF: \`${{ env.FNF_REF }}\`"
+            echo "- Botplay por padrão: **ATIVADO**"
+            echo "- Arquiteturas: $(if [ "${{ inputs.include_armv7 }}" == "true" ]; then echo 'arm64-v8a + armeabi-v7a'; else echo 'somente arm64-v8a'; fi)"
+            echo
+            echo 'Baixe o APK na aba **Artifacts** desta execução.'
+          } >> "$GITHUB_STEP_SUMMARY"
