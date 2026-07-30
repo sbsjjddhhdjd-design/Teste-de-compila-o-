@@ -167,8 +167,20 @@ jobs:
           haxe compile.hxml
           cd ../../../../..
 
-      - name: Compilar lime.ndll (nativo do host)
-        run: haxelib run lime rebuild ndll
+      - name: Compilar lime.ndll do host (lime rebuild cpp)
+        run: |
+          set +e
+          haxelib run lime rebuild cpp 2>&1 | tee /tmp/ndll.log
+          CODE=${PIPESTATUS[0]}
+          set -e
+          if [ "$CODE" != "0" ]; then
+            echo '--- FALHOU! últimas linhas do log: ---'
+            tail -40 /tmp/ndll.log
+            MSG=$(tail -c 6000 /tmp/ndll.log | sed -e 's/%/%25/g' -e ':a;N;$!ba;s/\n/%0A/g' -e 's/\r/%0D/g')
+            echo "::error title=Falha-lime-ndll::$MSG"
+            exit $CODE
+          fi
+          ls -la .haxelib/lime/git/ndll/ 2>/dev/null || true
         timeout-minutes: 40
 
       - name: Restaurar cache de compilação do hxcpp
