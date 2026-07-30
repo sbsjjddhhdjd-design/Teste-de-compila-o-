@@ -107,7 +107,7 @@ jobs:
             g++ make \
             libx11-dev libxi-dev libxext-dev libxinerama-dev libxrandr-dev \
             libgl-dev libgl1-mesa-dev \
-            libasound2-dev libpulse-dev libudev-dev
+            libasound2-dev libpulse-dev libudev-dev libdbus-1-dev libglu1-mesa-dev
           # Correção do libffi (a mesma usada no CI oficial)
           sudo ln -sf /usr/lib/x86_64-linux-gnu/libffi.so.8 /usr/lib/x86_64-linux-gnu/libffi.so.6 || true
 
@@ -184,60 +184,6 @@ jobs:
           haxe compile.hxml
           cd ../../../../..
 
-      # O Lime instalado via git/hmm veio SEM a pasta ndll/ (binarios prontos:
-      # lime.ndll do host + liblime-*.so do Android). Sem eles o build morre com
-      # "Could not find lime.ndll". Antes tentavamos recompilar com
-      # `lime rebuild cpp`, mas leva horas e quebra por falta de headers
-      # (ex.: dbus/dbus.h, que vem do pacote libdbus-1-dev).
-      # Solucao SEM COMPILAR NADA: o commit exato do Lime pinado no hmm.json
-      # tem os binarios prontos no proprio git. Baixamos so a pasta ndll/
-      # desse commit (sparse checkout) e copiamos. Leva segundos.
-      - name: Copiar lime.ndll e liblime prontos (sem compilar)
-        run: |
-          LIME_REF=$(python3 -c "import json;d=json.load(open('hmm.json'));print([l['ref'] for l in d['dependencies'] if l['name']=='lime'][0])")
-          echo "Lime pinado no hmm.json: $LIME_REF"
-          rm -rf /tmp/limesrc
-          git clone --filter=blob:none --no-checkout --sparse https://github.com/FunkinCrew/lime.git /tmp/limesrc
-          cd /tmp/limesrc
-          git sparse-checkout set ndll
-          git fetch --depth 1 origin "$LIME_REF"
-          git checkout FETCH_HEAD
-          cd "$GITHUB_WORKSPACE/funkin"
-          mkdir -p .haxelib/lime/git/ndll
-          cp -r /tmp/limesrc/ndll/* .haxelib/lime/git/ndll/
-          echo '--- ndll instalado: ---'
-          ls -la .haxelib/lime/git/ndll/
-          ls -la .haxelib/lime/git/ndll/Linux64/
-          ls -la .haxelib/lime/git/ndll/Android/ || true
-          if [ ! -f .haxelib/lime/git/ndll/Linux64/lime.ndll ]; then
-            echo "::error title=Falha-ndll::lime.ndll nao encontrado apos a copia dos binarios prontos"
-            exit 1
-          fi
-        timeout-minutes: 10
-
-      - name: Restaurar cache de compilação do hxcpp
-        uses: actions/cache@v4
-        with:
-          path: ${{ runner.temp }}/hxcpp_cache
-          key: hxcpp-android-${{ runner.os }}-${{ hashFiles('funkin/hmm.json') }}
-          restore-keys: |
-            hxcpp-android-${{ runner.os }}-
-
-      - name: Ativar cache do hxcpp
-        run: |
-          echo "HXCPP_COMPILE_CACHE=${{ runner.temp }}/hxcpp_cache" >> "$GITHUB_ENV"
-          echo "HXCPP_CACHE_MB=4096" >> "$GITHUB_ENV"
-
-      - name: Restaurar cache do Gradle
-        uses: actions/cache@v4
-        with:
-          path: |
-            ~/.gradle/caches
-            ~/.gradle/wrapper
-          key: gradle-android-${{ hashFiles('funkin/hmm.json') }}
-          restore-keys: |
-            gradle-android-
-
       # ------------------------------------------------------------------
       # 4. Configurar o Lime para Android
       #    Escreve o ~/.lime/config.xml diretamente (equivale ao interativo
@@ -262,6 +208,106 @@ jobs:
           echo '--- ~/.lime/config.xml ---'
           cat ~/.lime/config.xml
           ls "$ANDROID_HOME/ndk/${{ env.NDK_VERSION }}" | head -5
+
+
+      # Resolve o lime.ndll do HOST (necessario p/ executar o project.hxp) e
+      # os liblime-*.so do ANDROID (vao dentro do APK). A instalacao via
+      # git/hmm veio sem a pasta ndll/, entao tentamos NA ORDEM:
+      #  1. Se ja existe (cache de execucao anterior) -> valida e usa;
+      #  2. Copia os binarios prontos do proprio commit pinado do Lime.
+      #     OBS.: o lime.ndll de Linux64 foi compilado num Linux MUITO novo
+      #     (glibc 2.43) e normalmente NAO carrega no runner (Ubuntu 24.04,
+      #     glibc 2.39) - o erro "Could not find lime.ndll" e enganoso.
+      #     Mesmo assim a copia continua valendo: traz os .so do Android;
+      #  3. Baixa a release oficial do Lime do haxelib (compilada em glibc
+      #     antiga -> carrega no runner) e troca so o lime.ndll do host;
+      #  4. Plano final: compila do codigo do proprio fork com
+      #     `lime rebuild cpp` (demora ~1h+, mas ABI 100% compativel).
+      - name: Resolver lime.ndll do host + liblime do Android
+        run: |
+          NDLL_DIR=".haxelib/lime/git/ndll"
+          LIME_REF=$(python3 -c "import json;d=json.load(open('hmm.json'));print([l['ref'] for l in d['dependencies'] if l['name']=='lime'][0])")
+          LIME_VER=$(python3 -c "import json;print(json.load(open('.haxelib/lime/git/haxelib.json'))['version'])")
+          echo "Lime pinado: $LIME_REF (versao $LIME_VER)"
+
+          # Testa se o lime.ndll atual realmente CARREGA (o erro "Could not
+          # find" aparece tanto sem o arquivo quanto quando o dlopen falha)
+          ndll_ok() {
+            set +e
+            haxelib run lime display android > /tmp/probe.log 2>&1
+            set -e
+            if grep -q "Could not find lime.ndll" /tmp/probe.log; then
+              return 1
+            fi
+            return 0
+          }
+
+          if [ -f "$NDLL_DIR/Linux64/lime.ndll" ]; then
+            echo '>>> ndll ja existe (veio do cache); validando...'
+            if ndll_ok; then echo '>>> ndll do cache FUNCIONA'; exit 0; fi
+            echo '>>> ndll do cache nao carrega; substituindo...'
+          fi
+
+          echo '>>> Copiando binarios prontos do commit pinado do Lime...'
+          rm -rf /tmp/limesrc
+          git clone --filter=blob:none --no-checkout --sparse https://github.com/FunkinCrew/lime.git /tmp/limesrc
+          git -C /tmp/limesrc sparse-checkout set ndll
+          git -C /tmp/limesrc fetch --depth 1 origin "$LIME_REF"
+          git -C /tmp/limesrc checkout FETCH_HEAD
+          mkdir -p "$NDLL_DIR"
+          cp -r /tmp/limesrc/ndll/* "$NDLL_DIR"/
+          if ndll_ok; then echo '>>> ndll do fork FUNCIONA'; exit 0; fi
+          echo '>>> ndll do fork nao carrega neste runner; tentando release oficial do haxelib...'
+
+          if curl -fsSLo /tmp/lime-rel.zip "https://lib.haxe.org/p/lime/${LIME_VER}/download"; then
+            rm -rf /tmp/limerel && mkdir -p /tmp/limerel
+            unzip -q -o /tmp/lime-rel.zip -d /tmp/limerel
+            find /tmp/limerel -path "*Linux64/lime.ndll" -exec cp {} "$NDLL_DIR/Linux64/lime.ndll" \;
+            if ndll_ok; then echo '>>> ndll da release oficial FUNCIONA'; exit 0; fi
+            echo '>>> release oficial tambem nao serviu...'
+          else
+            echo '>>> nao consegui baixar a release do haxelib...'
+          fi
+
+          echo '>>> COMPILANDO o ndll do codigo do fork (demorado, aguarde)...'
+          set +e
+          haxelib run lime rebuild cpp 2>&1 | tee /tmp/ndll.log
+          CODE=${PIPESTATUS[0]}
+          set -e
+          if [ "$CODE" != "0" ]; then
+            echo '--- FALHOU! ultimas linhas do log: ---'
+            tail -40 /tmp/ndll.log
+            MSG=$(tail -c 6000 /tmp/ndll.log | sed -e 's/%/%25/g' -e ':a;N;$!ba;s/\n/%0A/g' -e 's/\r/%0D/g')
+            echo "::error title=Falha-lime-ndll::$MSG"
+            exit $CODE
+          fi
+          if ndll_ok; then echo '>>> ndll compilado FUNCIONA'; exit 0; fi
+          echo "::error title=Falha-ndll::lime.ndll ainda nao carrega apos todas as tentativas"
+          exit 1
+        timeout-minutes: 150   # so o plano final (compilar) e demorado
+
+      - name: Restaurar cache de compilação do hxcpp
+        uses: actions/cache@v4
+        with:
+          path: ${{ runner.temp }}/hxcpp_cache
+          key: hxcpp-android-${{ runner.os }}-${{ hashFiles('funkin/hmm.json') }}
+          restore-keys: |
+            hxcpp-android-${{ runner.os }}-
+
+      - name: Ativar cache do hxcpp
+        run: |
+          echo "HXCPP_COMPILE_CACHE=${{ runner.temp }}/hxcpp_cache" >> "$GITHUB_ENV"
+          echo "HXCPP_CACHE_MB=4096" >> "$GITHUB_ENV"
+
+      - name: Restaurar cache do Gradle
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.gradle/caches
+            ~/.gradle/wrapper
+          key: gradle-android-${{ hashFiles('funkin/hmm.json') }}
+          restore-keys: |
+            gradle-android-
 
       # ------------------------------------------------------------------
       # 5. Compilar o APK
