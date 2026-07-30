@@ -4,7 +4,7 @@ name: Build FNF Android APK (Botplay)
 #  1. Baixa o código-fonte oficial do Friday Night Funkin' (FunkinCrew/Funkin) na tag desejada;
 #  2. Aplica um patch em source/funkin/play/PlayState.hx para ativar o Botplay por padrão;
 #  3. Instala Haxe/haxelib/hmm (mesma toolchain usada no CI oficial do FunkinCrew);
-#  4. Instala Android SDK/NDK e configura o Lime;
+#  4. Instala Android SDK/NDK, compila o lime.ndll e configura o Lime;
 #  5. Compila o APK em modo release (arm64 por padrão);
 #  6. Assina o APK com uma keystore de testes gerada na hora;
 #  7. Publica o APK como artifact para download.
@@ -104,7 +104,7 @@ jobs:
             g++ make \
             libx11-dev libxi-dev libxext-dev libxinerama-dev libxrandr-dev \
             libgl-dev libgl1-mesa-dev \
-            libasound2-dev libpulse-dev
+            libasound2-dev libpulse-dev libudev-dev
           sudo ln -sf /usr/lib/x86_64-linux-gnu/libffi.so.8 /usr/lib/x86_64-linux-gnu/libffi.so.6 || true
 
       - name: Baixar FunkinCrew/Funkin (${{ env.FNF_REF }}) com submódulos
@@ -167,6 +167,10 @@ jobs:
           haxe compile.hxml
           cd ../../../../..
 
+      - name: Compilar lime.ndll (nativo do host)
+        run: haxelib run lime rebuild ndll
+        timeout-minutes: 40
+
       - name: Restaurar cache de compilação do hxcpp
         uses: actions/cache@v4
         with:
@@ -219,7 +223,17 @@ jobs:
           echo "ANDROID_NDK_ROOT=$ANDROID_NDK_ROOT"
           cat ~/.lime/config.xml || true
           touch .env
-          haxelib run lime build android -release -v --times $FLAGS
+          set +e
+          haxelib run lime build android -release -v --times $FLAGS 2>&1 | tee /tmp/build.log
+          CODE=${PIPESTATUS[0]}
+          set -e
+          if [ "$CODE" != "0" ]; then
+            echo '--- FALHOU! últimas linhas do log: ---'
+            tail -40 /tmp/build.log
+            MSG=$(tail -c 6000 /tmp/build.log | sed -e 's/%/%25/g' -e ':a;N;$!ba;s/\n/%0A/g' -e 's/\r/%0D/g')
+            echo "::error title=Falha-lime-build::$MSG"
+            exit $CODE
+          fi
         timeout-minutes: 300
 
       - name: Localizar e assinar o APK
