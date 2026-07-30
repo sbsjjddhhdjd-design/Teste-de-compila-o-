@@ -4,7 +4,7 @@ name: Build FNF Android APK (Botplay)
 #  1. Baixa o código-fonte oficial do Friday Night Funkin' (FunkinCrew/Funkin) na tag desejada;
 #  2. Aplica um patch em source/funkin/play/PlayState.hx para ativar o Botplay por padrão;
 #  3. Instala Haxe/haxelib/hmm (mesma toolchain usada no CI oficial do FunkinCrew);
-#  4. Instala Android SDK/NDK, compila o lime.ndll e configura o Lime;
+#  4. Instala Android SDK/NDK e configura o Lime (`lime setup android`);
 #  5. Compila o APK em modo release (arm64 por padrão);
 #  6. Assina o APK com uma keystore de testes gerada na hora;
 #  7. Publica o APK como artifact para download.
@@ -32,8 +32,8 @@ on:
       - main
 
 env:
-  HAXE_VERSION: '4.3.6'
-  NDK_VERSION: '29.0.13113456'
+  HAXE_VERSION: '4.3.6'          # Mesma versão usada no CI oficial do FunkinCrew (build/Dockerfile)
+  NDK_VERSION: '29.0.13113456'   # Versão indicada em docs/COMPILING_MOBILE.md
   BUILD_TOOLS: '35.0.0'
   FNF_REF: ${{ inputs.fnf_version || 'v0.8.5' }}
   GIT_TERMINAL_PROMPT: '0'
@@ -51,6 +51,9 @@ jobs:
         shell: bash
 
     steps:
+      # ------------------------------------------------------------------
+      # 0. Preparar o runner
+      # ------------------------------------------------------------------
       - name: Liberar espaço em disco
         uses: jlumbroso/free-disk-space@v1.3.1
         with:
@@ -105,15 +108,19 @@ jobs:
             libx11-dev libxi-dev libxext-dev libxinerama-dev libxrandr-dev \
             libgl-dev libgl1-mesa-dev \
             libasound2-dev libpulse-dev libudev-dev
+          # Correção do libffi (a mesma usada no CI oficial)
           sudo ln -sf /usr/lib/x86_64-linux-gnu/libffi.so.8 /usr/lib/x86_64-linux-gnu/libffi.so.6 || true
 
+      # ------------------------------------------------------------------
+      # 1. Baixar o código-fonte oficial do FNF (+ assets)
+      # ------------------------------------------------------------------
       - name: Baixar FunkinCrew/Funkin (${{ env.FNF_REF }}) com submódulos
         uses: actions/checkout@v4
         with:
           repository: FunkinCrew/Funkin
           ref: ${{ env.FNF_REF }}
           path: funkin
-          submodules: recursive
+          submodules: recursive   # assets/ e art/ são submódulos (são necessários)
 
       - name: Ajustar git
         working-directory: ${{ github.workspace }}
@@ -121,6 +128,12 @@ jobs:
           git config --global --replace-all safe.directory "$GITHUB_WORKSPACE"
           git config --global advice.detachedHead false
 
+      # ------------------------------------------------------------------
+      # 2. Ativar o Botplay por padrão
+      #    PlayState.hx:
+      #      linha ~393:  public var isBotPlayMode:Bool = false;   -> true
+      #      linha ~766:  isBotPlayMode = params.botPlayMode ?? false; -> ?? true
+      # ------------------------------------------------------------------
       - name: "Aplicar patch do Botplay (padrão: ativado)"
         if: ${{ github.event_name != 'workflow_dispatch' || inputs.enable_botplay }}
         run: |
@@ -130,10 +143,14 @@ jobs:
           sed -i 's/params\.botPlayMode ?? false;/params.botPlayMode ?? true;/' "$FILE"
           echo '=== Linhas após o patch ==='
           grep -n 'isBotPlayMode:Bool = \|params\.botPlayMode ??' "$FILE" | head -5
+          # Falha o build se o patch não pegou (ex.: o código mudou em versões futuras)
           grep -q 'public var isBotPlayMode:Bool = true;' "$FILE"
           grep -q 'params\.botPlayMode ?? true;' "$FILE"
           git diff --stat || true
 
+      # ------------------------------------------------------------------
+      # 3. Toolchain Haxe/haxelib/hmm (idêntica ao CI oficial do FunkinCrew)
+      # ------------------------------------------------------------------
       - name: Configurar haxelib + hmm (forks do FunkinCrew, branch funkin-patches)
         run: |
           GLOBAL_REPO="$(haxelib config --global)"
@@ -167,21 +184,36 @@ jobs:
           haxe compile.hxml
           cd ../../../../..
 
-      - name: Compilar lime.ndll do host (lime rebuild cpp)
+      # O Lime instalado via git/hmm veio SEM a pasta ndll/ (binarios prontos:
+      # lime.ndll do host + liblime-*.so do Android). Sem eles o build morre com
+      # "Could not find lime.ndll". Antes tentavamos recompilar com
+      # `lime rebuild cpp`, mas leva horas e quebra por falta de headers
+      # (ex.: dbus/dbus.h, que vem do pacote libdbus-1-dev).
+      # Solucao SEM COMPILAR NADA: o commit exato do Lime pinado no hmm.json
+      # tem os binarios prontos no proprio git. Baixamos so a pasta ndll/
+      # desse commit (sparse checkout) e copiamos. Leva segundos.
+      - name: Copiar lime.ndll e liblime prontos (sem compilar)
         run: |
-          set +e
-          haxelib run lime rebuild cpp 2>&1 | tee /tmp/ndll.log
-          CODE=${PIPESTATUS[0]}
-          set -e
-          if [ "$CODE" != "0" ]; then
-            echo '--- FALHOU! últimas linhas do log: ---'
-            tail -40 /tmp/ndll.log
-            MSG=$(tail -c 6000 /tmp/ndll.log | sed -e 's/%/%25/g' -e ':a;N;$!ba;s/\n/%0A/g' -e 's/\r/%0D/g')
-            echo "::error title=Falha-lime-ndll::$MSG"
-            exit $CODE
+          LIME_REF=$(python3 -c "import json;d=json.load(open('hmm.json'));print([l['ref'] for l in d['dependencies'] if l['name']=='lime'][0])")
+          echo "Lime pinado no hmm.json: $LIME_REF"
+          rm -rf /tmp/limesrc
+          git clone --filter=blob:none --no-checkout --sparse https://github.com/FunkinCrew/lime.git /tmp/limesrc
+          cd /tmp/limesrc
+          git sparse-checkout set ndll
+          git fetch --depth 1 origin "$LIME_REF"
+          git checkout FETCH_HEAD
+          cd "$GITHUB_WORKSPACE/funkin"
+          mkdir -p .haxelib/lime/git/ndll
+          cp -r /tmp/limesrc/ndll/* .haxelib/lime/git/ndll/
+          echo '--- ndll instalado: ---'
+          ls -la .haxelib/lime/git/ndll/
+          ls -la .haxelib/lime/git/ndll/Linux64/
+          ls -la .haxelib/lime/git/ndll/Android/ || true
+          if [ ! -f .haxelib/lime/git/ndll/Linux64/lime.ndll ]; then
+            echo "::error title=Falha-ndll::lime.ndll nao encontrado apos a copia dos binarios prontos"
+            exit 1
           fi
-          ls -la .haxelib/lime/git/ndll/ 2>/dev/null || true
-        timeout-minutes: 120
+        timeout-minutes: 10
 
       - name: Restaurar cache de compilação do hxcpp
         uses: actions/cache@v4
@@ -206,6 +238,13 @@ jobs:
           restore-keys: |
             gradle-android-
 
+      # ------------------------------------------------------------------
+      # 4. Configurar o Lime para Android
+      #    Escreve o ~/.lime/config.xml diretamente (equivale ao interativo
+      #    `lime setup android`, mas sem depender de prompts) e também
+      #    exporta ANDROID_SDK / ANDROID_NDK_ROOT como variáveis de ambiente
+      #    (o build do Lime/hxcpp lê das duas fontes).
+      # ------------------------------------------------------------------
       - name: Configurar Lime para Android (config.xml direto)
         run: |
           mkdir -p ~/.lime
@@ -224,17 +263,20 @@ jobs:
           cat ~/.lime/config.xml
           ls "$ANDROID_HOME/ndk/${{ env.NDK_VERSION }}" | head -5
 
+      # ------------------------------------------------------------------
+      # 5. Compilar o APK
+      # ------------------------------------------------------------------
       - name: Compilar o jogo (lime build android -release)
         run: |
           FLAGS="-DNO_FEATURE_MOBILE_ADVERTISEMENTS"
           if [ "${{ inputs.include_armv7 }}" != "true" ]; then
-            FLAGS="$FLAGS -DEXCLUDE_ARMV7"
+            FLAGS="$FLAGS -DEXCLUDE_ARMV7"   # só arm64 por padrão (build ~2x mais rápido)
           fi
           echo "Flags do build: $FLAGS"
           echo "ANDROID_SDK=$ANDROID_SDK"
           echo "ANDROID_NDK_ROOT=$ANDROID_NDK_ROOT"
           cat ~/.lime/config.xml || true
-          touch .env
+          touch .env   # o project.hxp do FNF procura esse arquivo (mesmo vazio)
           set +e
           haxelib run lime build android -release -v --times $FLAGS 2>&1 | tee /tmp/build.log
           CODE=${PIPESTATUS[0]}
@@ -242,12 +284,16 @@ jobs:
           if [ "$CODE" != "0" ]; then
             echo '--- FALHOU! últimas linhas do log: ---'
             tail -40 /tmp/build.log
+            # Envia o rabo do log como anotação (legível pela Checks API)
             MSG=$(tail -c 6000 /tmp/build.log | sed -e 's/%/%25/g' -e ':a;N;$!ba;s/\n/%0A/g' -e 's/\r/%0D/g')
             echo "::error title=Falha-lime-build::$MSG"
             exit $CODE
           fi
         timeout-minutes: 300
 
+      # ------------------------------------------------------------------
+      # 6. Assinar o APK (keystore de testes gerada nesta execução)
+      # ------------------------------------------------------------------
       - name: Localizar e assinar o APK
         working-directory: ${{ github.workspace }}
         run: |
@@ -276,6 +322,9 @@ jobs:
           "$BUILD_TOOLS_DIR/apksigner" verify --print-certs "Funkin-${{ env.FNF_REF }}-botplay-arm64.apk" | head -5
           ls -lh "Funkin-${{ env.FNF_REF }}-botplay-arm64.apk"
 
+      # ------------------------------------------------------------------
+      # 7. Publicar o APK
+      # ------------------------------------------------------------------
       - name: Publicar artifact com o APK
         uses: actions/upload-artifact@v4
         with:
@@ -292,7 +341,7 @@ jobs:
             echo '## Build concluído :tada:'
             echo
             echo "- Versão do FNF: \`${{ env.FNF_REF }}\`"
-            echo "- Botplay por padrão: **ATIVADO**"
+            echo "- Botplay por padrão: **ATIVADO** (see inputs)"
             echo "- Arquiteturas: $(if [ "${{ inputs.include_armv7 }}" == "true" ]; then echo 'arm64-v8a + armeabi-v7a'; else echo 'somente arm64-v8a'; fi)"
             echo
             echo 'Baixe o APK na aba **Artifacts** desta execução.'
