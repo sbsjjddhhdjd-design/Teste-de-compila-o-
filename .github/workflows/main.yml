@@ -181,7 +181,7 @@ jobs:
             exit $CODE
           fi
           ls -la .haxelib/lime/git/ndll/ 2>/dev/null || true
-        timeout-minutes: 40
+        timeout-minutes: 120
 
       - name: Restaurar cache de compilação do hxcpp
         uses: actions/cache@v4
