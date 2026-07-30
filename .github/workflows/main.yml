@@ -39,6 +39,7 @@ env:
   GIT_TERMINAL_PROMPT: '0'
   DEBIAN_FRONTEND: 'noninteractive'
   GRADLE_OPTS: '-Xmx4g -Dfile.encoding=UTF-8'
+  HXCPP_COMPILE_THREADS: '4'  # runner ubuntu-latest tem 4 vCPUs: compila C++ em paralelo
 
 jobs:
   build:
@@ -211,80 +212,82 @@ jobs:
 
 
       # Resolve o lime.ndll do HOST (necessario p/ executar o project.hxp) e
-      # os liblime-*.so do ANDROID (vao dentro do APK). A instalacao via
-      # git/hmm veio sem a pasta ndll/, entao tentamos NA ORDEM:
-      #  1. Se ja existe (cache de execucao anterior) -> valida e usa;
-      #  2. Copia os binarios prontos do proprio commit pinado do Lime.
-      #     OBS.: o lime.ndll de Linux64 foi compilado num Linux MUITO novo
-      #     (glibc 2.43) e normalmente NAO carrega no runner (Ubuntu 24.04,
-      #     glibc 2.39) - o erro "Could not find lime.ndll" e enganoso.
-      #     Mesmo assim a copia continua valendo: traz os .so do Android;
-      #  3. Baixa a release oficial do Lime do haxelib (compilada em glibc
-      #     antiga -> carrega no runner) e troca so o lime.ndll do host;
-      #  4. Plano final: compila do codigo do proprio fork com
-      #     `lime rebuild cpp` (demora ~1h+, mas ABI 100% compativel).
+      # os liblime-*.so do ANDROID (vao dentro do APK). Historico:
+      #  - O ndll pronto do fork NAO carrega no runner (exige glibc 2.43,
+      #    Ubuntu 24.04 tem 2.39);
+      #  - A release oficial do haxelib carrega, mas NAO tem as primitivas
+      #    novas do fork (ex.: lime_bytes_write_file) -> "Primitive not found";
+      #  => Saida: copiar os binarios do fork (so os .so do Android importam)
+      #     e COMPILAR o lime.ndll do host do codigo do proprio fork
+      #     (compatibilidade 100%). Se uma execucao anterior ja compilou e
+      #     o cache sobreviveu, apenas validamos e seguimos.
       - name: Resolver lime.ndll do host + liblime do Android
         run: |
           NDLL_DIR=".haxelib/lime/git/ndll"
           LIME_REF=$(python3 -c "import json;d=json.load(open('hmm.json'));print([l['ref'] for l in d['dependencies'] if l['name']=='lime'][0])")
-          LIME_VER=$(python3 -c "import json;print(json.load(open('.haxelib/lime/git/haxelib.json'))['version'])")
-          echo "Lime pinado: $LIME_REF (versao $LIME_VER)"
+          echo "Lime pinado: $LIME_REF"
 
-          # Testa se o lime.ndll atual realmente CARREGA (o erro "Could not
-          # find" aparece tanto sem o arquivo quanto quando o dlopen falha)
+          # Teste REAL: compila um mini-programa que carrega o lime.ndll e
+          # chama uma primitiva que SO existe no fork. Falha (=1) se o ndll
+          # nao carrega (glibc) OU se e de outra versao (sem primitiva).
+          cat > /tmp/ProbeNdll.hx <<'HXEOF'
+          import lime.system.CFFI;
+          class ProbeNdll {
+            static function main() {
+              try {
+                CFFI.load("lime", "lime_bytes_write_file", 2);
+              } catch (e:Dynamic) {
+                Sys.exit(1);
+              }
+              Sys.exit(0);
+            }
+          }
+          HXEOF
           ndll_ok() {
             set +e
-            haxelib run lime display android > /tmp/probe.log 2>&1
+            haxe -lib lime -cp /tmp -main ProbeNdll -neko /tmp/probe_ndll.n > /tmp/probe.log 2>&1 && neko /tmp/probe_ndll.n >> /tmp/probe.log 2>&1
+            CODE=$?
             set -e
-            if grep -q "Could not find lime.ndll" /tmp/probe.log; then
-              return 1
-            fi
-            return 0
+            return $CODE
           }
 
-          if [ -f "$NDLL_DIR/Linux64/lime.ndll" ]; then
-            echo '>>> ndll ja existe (veio do cache); validando...'
-            if ndll_ok; then echo '>>> ndll do cache FUNCIONA'; exit 0; fi
-            echo '>>> ndll do cache nao carrega; substituindo...'
-          fi
-
-          echo '>>> Copiando binarios prontos do commit pinado do Lime...'
-          rm -rf /tmp/limesrc
-          git clone --filter=blob:none --no-checkout --sparse https://github.com/FunkinCrew/lime.git /tmp/limesrc
-          git -C /tmp/limesrc sparse-checkout set ndll
-          git -C /tmp/limesrc fetch --depth 1 origin "$LIME_REF"
-          git -C /tmp/limesrc checkout FETCH_HEAD
-          mkdir -p "$NDLL_DIR"
-          cp -r /tmp/limesrc/ndll/* "$NDLL_DIR"/
-          if ndll_ok; then echo '>>> ndll do fork FUNCIONA'; exit 0; fi
-          echo '>>> ndll do fork nao carrega neste runner; tentando release oficial do haxelib...'
-
-          if curl -fsSLo /tmp/lime-rel.zip "https://lib.haxe.org/p/lime/${LIME_VER}/download"; then
-            rm -rf /tmp/limerel && mkdir -p /tmp/limerel
-            unzip -q -o /tmp/lime-rel.zip -d /tmp/limerel
-            find /tmp/limerel -path "*Linux64/lime.ndll" -exec cp {} "$NDLL_DIR/Linux64/lime.ndll" \;
-            if ndll_ok; then echo '>>> ndll da release oficial FUNCIONA'; exit 0; fi
-            echo '>>> release oficial tambem nao serviu...'
+          if [ -f "$NDLL_DIR/Linux64/lime.ndll" ] && ndll_ok; then
+            echo '>>> ndll ja existente (cache) FUNCIONA'
           else
-            echo '>>> nao consegui baixar a release do haxelib...'
+            echo '>>> Copiando binarios prontos do commit pinado (util p/ .so do Android)...'
+            rm -rf /tmp/limesrc
+            git clone --filter=blob:none --no-checkout --sparse https://github.com/FunkinCrew/lime.git /tmp/limesrc
+            git -C /tmp/limesrc sparse-checkout set ndll
+            git -C /tmp/limesrc fetch --depth 1 origin "$LIME_REF"
+            git -C /tmp/limesrc checkout FETCH_HEAD
+            mkdir -p "$NDLL_DIR"
+            cp -r /tmp/limesrc/ndll/* "$NDLL_DIR"/
+            if ndll_ok; then
+              echo '>>> ndll pronto do fork FUNCIONA (runner atualizado?!)'
+            else
+              echo '>>> ndll pronto nao serve neste runner; COMPILANDO do codigo do fork (~20-40min com 4 threads)...'
+              set +e
+              haxelib run lime rebuild cpp 2>&1 | tee /tmp/ndll.log
+              CODE=${PIPESTATUS[0]}
+              set -e
+              if [ "$CODE" != "0" ]; then
+                echo '--- FALHOU! ultimas linhas do log: ---'
+                tail -40 /tmp/ndll.log
+                MSG=$(tail -c 6000 /tmp/ndll.log | sed -e 's/%/%25/g' -e ':a;N;$!ba;s/\n/%0A/g' -e 's/\r/%0D/g')
+                echo "::error title=Falha-lime-ndll::$MSG"
+                exit $CODE
+              fi
+              if ! ndll_ok; then
+                echo "::error title=Falha-ndll::lime.ndll compilou mas nao carrega"
+                tail -20 /tmp/probe.log
+                exit 1
+              fi
+              echo '>>> ndll COMPILADO e funcionando'
+            fi
           fi
-
-          echo '>>> COMPILANDO o ndll do codigo do fork (demorado, aguarde)...'
-          set +e
-          haxelib run lime rebuild cpp 2>&1 | tee /tmp/ndll.log
-          CODE=${PIPESTATUS[0]}
-          set -e
-          if [ "$CODE" != "0" ]; then
-            echo '--- FALHOU! ultimas linhas do log: ---'
-            tail -40 /tmp/ndll.log
-            MSG=$(tail -c 6000 /tmp/ndll.log | sed -e 's/%/%25/g' -e ':a;N;$!ba;s/\n/%0A/g' -e 's/\r/%0D/g')
-            echo "::error title=Falha-lime-ndll::$MSG"
-            exit $CODE
-          fi
-          if ndll_ok; then echo '>>> ndll compilado FUNCIONA'; exit 0; fi
-          echo "::error title=Falha-ndll::lime.ndll ainda nao carrega apos todas as tentativas"
-          exit 1
-        timeout-minutes: 150   # so o plano final (compilar) e demorado
+          echo '--- ndll final: ---'
+          ls -la "$NDLL_DIR/Linux64/"
+        timeout-minutes: 150   # compilar o ndll e a parte demorada
 
       - name: Restaurar cache de compilação do hxcpp
         uses: actions/cache@v4
