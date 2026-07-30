@@ -4,7 +4,7 @@ name: Build FNF Android APK (Botplay)
 #  1. Baixa o código-fonte oficial do Friday Night Funkin' (FunkinCrew/Funkin) na tag desejada;
 #  2. Aplica um patch em source/funkin/play/PlayState.hx para ativar o Botplay por padrão;
 #  3. Instala Haxe/haxelib/hmm (mesma toolchain usada no CI oficial do FunkinCrew);
-#  4. Instala Android SDK/NDK e configura o Lime (`lime setup android`);
+#  4. Instala Android SDK/NDK e configura o Lime;
 #  5. Compila o APK em modo release (arm64 por padrão);
 #  6. Assina o APK com uma keystore de testes gerada na hora;
 #  7. Publica o APK como artifact para download.
@@ -176,16 +176,23 @@ jobs:
           restore-keys: |
             gradle-android-
 
-      - name: lime setup android (não-interativo)
+      - name: Configurar Lime para Android (config.xml direto)
         run: |
-          haxelib run lime setup || true
-          printf '%s\n%s\n%s\n' \
-            "$ANDROID_HOME" \
-            "$ANDROID_HOME/ndk/${{ env.NDK_VERSION }}" \
-            "$JAVA_HOME" | haxelib run lime setup android
+          mkdir -p ~/.lime
+          cat > ~/.lime/config.xml <<EOF
+          <?xml version="1.0" encoding="utf-8"?>
+          <project>
+          <define name="ANDROID_SDK" value="$ANDROID_HOME" />
+          <define name="ANDROID_NDK_ROOT" value="$ANDROID_HOME/ndk/${{ env.NDK_VERSION }}" />
+          <define name="JAVA_HOME" value="$JAVA_HOME" />
+          <define name="ANDROID_SETUP" value="true" />
+          </project>
+          EOF
+          echo "ANDROID_SDK=$ANDROID_HOME" >> "$GITHUB_ENV"
+          echo "ANDROID_NDK_ROOT=$ANDROID_HOME/ndk/${{ env.NDK_VERSION }}" >> "$GITHUB_ENV"
           echo '--- ~/.lime/config.xml ---'
-          cat ~/.lime/config.xml || true
-          ls -la "$ANDROID_HOME/ndk/${{ env.NDK_VERSION }}"
+          cat ~/.lime/config.xml
+          ls "$ANDROID_HOME/ndk/${{ env.NDK_VERSION }}" | head -5
 
       - name: Compilar o jogo (lime build android -release)
         run: |
@@ -194,6 +201,10 @@ jobs:
             FLAGS="$FLAGS -DEXCLUDE_ARMV7"
           fi
           echo "Flags do build: $FLAGS"
+          echo "ANDROID_SDK=$ANDROID_SDK"
+          echo "ANDROID_NDK_ROOT=$ANDROID_NDK_ROOT"
+          cat ~/.lime/config.xml || true
+          touch .env
           haxelib run lime build android -release -v --times $FLAGS
         timeout-minutes: 300
 
